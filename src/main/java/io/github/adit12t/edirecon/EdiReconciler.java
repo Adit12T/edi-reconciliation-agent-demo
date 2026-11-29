@@ -3,6 +3,11 @@ package io.github.adit12t.edirecon;
 import io.github.adit12t.edirecon.Model.ClientResult;
 import io.github.adit12t.edirecon.Model.Finding;
 import io.github.adit12t.edirecon.Model.Report;
+import io.github.adit12t.edirecon.llm.LlmClient;
+import io.github.adit12t.edirecon.triage.LlmTriager;
+import io.github.adit12t.edirecon.triage.RuleBasedTriager;
+import io.github.adit12t.edirecon.triage.Triage;
+import io.github.adit12t.edirecon.triage.Triager;
 
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
@@ -15,8 +20,9 @@ import java.util.Set;
 public class EdiReconciler {
 
     private static final Set<String> OPTIONS = Set.of("reference", "candidate", "lob", "out");
-    private static final String USAGE =
-            "Usage: EdiReconciler [--reference DIR] [--candidate DIR] [--lob LINE_OF_BUSINESS] [--out DIR]";
+    private static final Set<String> FLAGS = Set.of("llm");
+    private static final String USAGE = "Usage: EdiReconciler [--reference DIR] [--candidate DIR] "
+            + "[--lob LINE_OF_BUSINESS] [--out DIR] [--llm]";
 
     public static void main(String[] args) {
         try {
@@ -41,7 +47,8 @@ public class EdiReconciler {
         Path outDir = Path.of(options.getOrDefault("out", "out"));
 
         Report report = new Reconciler().reconcile(reference, candidate, lineOfBusiness);
-        new ReportWriter().write(report, outDir);
+        Triage triage = chooseTriager(options.containsKey("llm")).triage(report);
+        new ReportWriter().write(report, triage, outDir);
 
         for (ClientResult result : report.results()) {
             System.out.printf("%-8s %s%n", result.client().id(),
@@ -52,7 +59,22 @@ public class EdiReconciler {
         }
         report.skipped().forEach(skipped ->
                 System.out.printf("%-8s skipped: %s%n", skipped.clientId(), skipped.reason()));
+        System.out.println("Triage: " + triage.decision() + " (" + triage.triager() + ")"
+                + (triage.note() == null ? "" : "; " + triage.note()));
         System.out.println("Report: " + outDir.resolve("report.md"));
+    }
+
+    /** Offline unless --llm is given: real EDI files hold member data, so sending them to a model is opt-in. */
+    private static Triager chooseTriager(boolean useModel) {
+        Triager offline = new RuleBasedTriager();
+        if (!useModel) {
+            return offline;
+        }
+        LlmClient client = LlmClient.fromEnvironment(System.getenv());
+        if (client == null) {
+            throw new IllegalArgumentException("--llm needs ANTHROPIC_API_KEY, or LLM_PROVIDER=openai with OPENAI_BASE_URL");
+        }
+        return new LlmTriager(client, offline);
     }
 
     /** Reads "--name value" pairs; rejects unknown options and options without a value. */
@@ -60,6 +82,11 @@ public class EdiReconciler {
         Map<String, String> options = new HashMap<>();
         for (int i = 0; i < args.length; i += 2) {
             String name = args[i].startsWith("--") ? args[i].substring(2) : null;
+            if (name != null && FLAGS.contains(name)) {
+                options.put(name, "true");
+                i--;
+                continue;
+            }
             if (name == null || !OPTIONS.contains(name)) {
                 throw new IllegalArgumentException("Unknown option: " + args[i]);
             }

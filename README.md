@@ -1,7 +1,26 @@
 # EDI reconciliation agent (demo)
 
+[![CI](https://github.com/Adit12T/edi-reconciliation-agent-demo/actions/workflows/ci.yml/badge.svg)](https://github.com/Adit12T/edi-reconciliation-agent-demo/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Compares a client's EDI files between two environments and reports what is missing, duplicated,
-extra or changed, with a likely cause for each difference.
+extra or changed, with a likely cause for each difference, then writes a **release triage**
+(BLOCK / REVIEW / PASS, root-cause themes, one prioritised action per finding). Triage is rule-based by default
+or written by a model (`--llm`: Claude, or any OpenAI-compatible endpoint such as Azure OpenAI or local Ollama).
+The model's reply is checked against a policy in code, so it cannot drop, invent or downgrade a finding.
+
+## Results
+
+Measured by [ai-eval](https://github.com/Adit12T/ai-eval) (`suites/edi-agent.yaml`, deterministic checks, no model):
+
+| Metric | Result |
+|---|---|
+| Eval suite (10 cases: sample data, generated mutations, metamorphic invariants) | **10 / 10 pass** (95% Wilson CI 72–100%) |
+| Precision / recall on generated, labelled differences (MISSING, EXTRA, DUPLICATE, CHANGED) | **1.00 / 1.00** |
+| Invariants: identical environments → 0 findings; member order ignored; swapping environments swaps MISSING and EXTRA; deterministic output | all hold |
+| Triage guardrails (unit tests with a scripted model): downgraded decision, invented member id, missing item, non-JSON reply | all rejected; one correction round, then offline fallback |
+
+Model-written triage quality has not been scored on a labelled set yet; the guardrails above are what is tested.
 
 > **About this repository.** This is a clean-room demo of a pattern I built and use professionally.
 > It was written from scratch for this repository and contains no employer code, data, mappings or rules.
@@ -35,6 +54,12 @@ client lists ─▶ clients enabled in both ─▶ load EDI files per line of bu
 
 4. **Explain.** Attaches a likely cause to each difference, for example "only dates differ: check date mapping
    and cut-off rules".
+5. **Triage.** Numbers the findings (F1, F2, ...) and writes the release decision, themes and next steps.
+   With `--llm` a model writes it as JSON. `TriagePolicy` then checks it: one item per finding and no unknown ids.
+   Lost or doubled records (MISSING, NO_FILES, DUPLICATE) force BLOCK and P1, and CHANGED and EXTRA are at least
+   REVIEW and P2. The summary may only name members that appear in the findings.
+   If the reply breaks any rule, the violations go back to the model once. If it breaks a rule again,
+   the offline triage is used and the report says why.
 
 ## Run it
 
@@ -68,10 +93,30 @@ BRAVO    1 difference(s)
 DELTA    match
 CHARLIE  skipped: enabled only in env-a
 ECHO     skipped: 'medical' is not configured in both environments
+Triage: BLOCK (rule-based (offline))
 Report: out/report.md
 ```
 
-The full report for the sample data is in [docs/sample-report.md](docs/sample-report.md).
+The full report for the sample data is in [docs/sample-output/report.md](docs/sample-output/report.md).
+
+### Model-written triage (`--llm`)
+
+```bash
+ANTHROPIC_API_KEY=sk-...  java -cp build io.github.adit12t.edirecon.EdiReconciler --llm          # Claude
+LLM_PROVIDER=openai OPENAI_BASE_URL=http://localhost:11434/v1 LLM_MODEL=qwen3 \
+  java -cp build io.github.adit12t.edirecon.EdiReconciler --llm                                # local Ollama
+LLM_PROVIDER=openai OPENAI_BASE_URL=https://<resource>.openai.azure.com/openai/v1 OPENAI_API_KEY=... LLM_MODEL=<deployment> \
+  java -cp build io.github.adit12t.edirecon.EdiReconciler --llm                                # Azure OpenAI
+```
+
+| Variable | Meaning |
+|---|---|
+| `LLM_PROVIDER` | `anthropic` or `openai` (OpenAI-compatible). If unset: `anthropic` when `ANTHROPIC_API_KEY` is set, else `openai` when `OPENAI_BASE_URL` or `OPENAI_API_KEY` is set |
+| `LLM_MODEL` | Model or deployment name (defaults: `claude-sonnet-5-5`, `gpt-5-mini`) |
+| `ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_KEY` | Credentials and endpoint |
+
+`--llm` is opt-in because the prompt contains member ids and record details. With real data, use it
+only with a model endpoint your organisation has approved for that data.
 
 ### With Docker
 
@@ -100,6 +145,7 @@ On Linux, add `AGENT_USER="$(id -u):$(id -g)"` before `docker compose` (or `--us
 | `--candidate` | `sample-data/env-b` | The environment being checked |
 | `--lob` | `medical` | Line of business to compare |
 | `--out` | `out` | Where the report is written |
+| `--llm` | off | Model-written triage (see above); offline triage otherwise |
 
 With Maven, pass them as `-Dexec.args="--lob dental"`.
 
@@ -114,7 +160,7 @@ A Claude agent connects over MCP, calls those tools, and explains the results to
 drawing on internal documentation and known past cases. The model never does the comparison itself,
 so every count and member id in a report comes from code, not from the model.
 
-Here the comparison runs from the command line with no API key. The same code is also exposed as the
+Here the comparison and triage run from the command line with no API key; `--llm` adds the model step. The same code is also exposed as the
 `compare_edi_environments` MCP tool in [spring-boot-mcp-server](https://github.com/Adit12T/spring-boot-mcp-server).
 
 ## Design decisions
@@ -126,17 +172,23 @@ Here the comparison runs from the command line with no API key. The same code is
 - **A missing file is one finding, not hundreds.** If a client has no files in the candidate,
   that is reported once instead of as one missing record per member.
 - **Causes are hints.** The report says so. A developer confirms them.
+- **The model ranks, code decides the floor.** A model may make a finding more urgent, never less, and it
+  cannot remove one. A policy check in code is cheaper and more reliable than asking the model to behave.
+- **One provider interface.** Claude and every OpenAI-compatible endpoint (hosted or local) sit behind
+  `LlmClient`, so changing the model is a configuration change.
 
 ## Layout
 
 ```
-src/main/java/.../edirecon   the reconciler (EdiReconciler is the entry point)
-src/test/java/.../edirecon   JUnit 5 tests
-sample-data/env-a, env-b     synthetic client lists and EDI files for two environments
-docs/sample-report.md        example report
+src/main/java/.../edirecon          the reconciler (EdiReconciler is the entry point)
+src/main/java/.../edirecon/triage   release triage: policy, offline triager, model triager
+src/main/java/.../edirecon/llm      model clients: Anthropic, OpenAI-compatible
+src/test/java/.../edirecon          JUnit 5 tests
+sample-data/env-a, env-b            synthetic client lists and EDI files for two environments
+docs/sample-output/report.md        example report for the sample data
 Dockerfile, docker-compose.yml container build and one-shot run
 ```
 
 ## License
 
-Copyright © 2026 Aditya Tripathi. All rights reserved. The code is published for viewing only; see [LICENSE](LICENSE). Security reports: see [SECURITY.md](SECURITY.md).
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright © 2026 Aditya Tripathi. Security reports: see [SECURITY.md](SECURITY.md).

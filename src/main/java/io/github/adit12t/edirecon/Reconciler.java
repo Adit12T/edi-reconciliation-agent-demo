@@ -91,13 +91,11 @@ public class Reconciler {
                         hints.missing()));
                 continue;
             }
-            List<String> differences = differences(entry.getValue().get(0), inCandidate.get(0),
+            Map<String, String> differences = differences(entry.getValue().get(0), inCandidate.get(0),
                     referenceName, candidateName);
             if (!differences.isEmpty()) {
-                Set<String> segmentIds = new TreeSet<>();
-                differences.forEach(difference -> segmentIds.add(difference.substring(0, difference.indexOf(':'))));
-                findings.add(new Finding(FindingType.CHANGED, id, memberId, String.join("; ", differences),
-                        hints.changed(segmentIds)));
+                findings.add(new Finding(FindingType.CHANGED, id, memberId, String.join("; ", differences.values()),
+                        hints.changed(new TreeSet<>(differences.keySet()))));
             }
         }
         for (Map.Entry<String, List<MemberRecord>> entry : candidateById.entrySet()) {
@@ -125,20 +123,20 @@ public class Reconciler {
         }
     }
 
-    /** Segment-by-segment comparison of two member loops, keyed by segment id (INS, NM1, DTP, ...). */
-    private List<String> differences(MemberRecord reference, MemberRecord candidate,
+    /** Segment-by-segment comparison of two member loops: segment id (INS, NM1, DTP, ...) to description. */
+    private Map<String, String> differences(MemberRecord reference, MemberRecord candidate,
                                      String referenceName, String candidateName) {
         Map<String, String> referenceSegments = bySegmentId(reference);
         Map<String, String> candidateSegments = bySegmentId(candidate);
         Set<String> ids = new LinkedHashSet<>(referenceSegments.keySet());
         ids.addAll(candidateSegments.keySet());
 
-        List<String> differences = new ArrayList<>();
+        Map<String, String> differences = new LinkedHashMap<>();
         for (String segmentId : ids) {
             String left = referenceSegments.getOrDefault(segmentId, "(absent)");
             String right = candidateSegments.getOrDefault(segmentId, "(absent)");
             if (!left.equals(right)) {
-                differences.add(segmentId + ": " + referenceName + " `" + left + "` vs "
+                differences.put(segmentId, segmentId + ": " + referenceName + " `" + left + "` vs "
                         + candidateName + " `" + right + "`");
             }
         }
