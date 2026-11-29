@@ -28,6 +28,9 @@ jobs:
       - name: Run the demo on the sample data
         run: mvn -B -q compile exec:java
 
+      - name: Sample output in docs/ is up to date
+        run: diff out/report.md docs/sample-output/report.md
+
   docker:
     runs-on: ubuntu-latest
     steps:
